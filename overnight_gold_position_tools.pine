@@ -1,0 +1,176 @@
+//@version=6
+// =============================================================================
+// Overnight Gold: London Fix + Regime  —  with on-chart Position Tool
+// -----------------------------------------------------------------------------
+// Arms a long during the London-afternoon window, holds overnight, and exits
+// via one of three routes:
+//   (a) a REAL take-profit limit at the top of the green reward box,
+//   (b) the ATR "disaster" stop, or
+//   (c) the London AM-fix time exit, as a fallback if neither (a) nor (b) hit.
+// 200-EMA regime gate, 1%-equity-at-risk sizing.
+//
+// Position tool drawn for every trade:
+//   * blue entry line + BUY label (size in oz, entry / stop / TP price)
+//   * red risk zone (entry -> stop)  and  green reward zone (entry -> TP)
+//   * boxes grow to the right while the trade is open
+//   * EXIT label at the close with realized P&L (USD) and R multiple
+//   * BUY / EXIT arrows, and shaded entry/exit session windows
+//
+// The top of the green reward box IS the take-profit limit price: both read the
+// same stored value (pendingTarget), so a touch of the box top closes the trade.
+// Entry / stop / target are locked in at the signal bar's close, so nothing
+// repaints and the bracket can be submitted in the same breath as the entry.
+//
+// Apply to an XAU/USD (or GC) 1H chart. The Strategy Tester still shows stats.
+// Educational/research use only. Not financial advice.
+// =============================================================================
+strategy("Overnight Gold: London Fix + Regime, 1% risk (XAU/USD)",
+     overlay          = true,
+     initial_capital  = 50000,
+     default_qty_type  = strategy.fixed,
+     default_qty_value = 1,
+     pyramiding       = 0,
+     commission_type  = strategy.commission.percent,
+     commission_value = 0.01,          // 0.01% ~ 1bp per side (spec's 0.0001 read as a fraction)
+     currency         = currency.USD)
+
+// -------------------------------- inputs -------------------------------------
+regime_len    = input.int(200,   "Regime EMA length", minval=50, maxval=400,          group="Strategy")
+atr_len       = input.int(14,    "ATR length",                                         group="Strategy")
+stop_mult     = input.float(3.0, "Disaster stop (ATR x)",                              group="Strategy")
+risk_pct      = input.float(1.0, "Risk per trade (% of equity)", minval=0.1, maxval=5.0, group="Strategy")
+use_regime    = input.bool(true, "Use 200-EMA regime gate",                            group="Strategy")
+arm_entry_ses = input.session("1400-1500", "Arm entry (London)",                       group="Strategy")
+arm_exit_ses  = input.session("0900-1000", "Arm exit (London)",                        group="Strategy")
+
+// --------------------------- position-tool inputs ----------------------------
+showPos   = input.bool(true, "Show position tool", group="Position tool")
+targetRR  = input.float(1.0, "Take-profit target (R multiple)", minval=0.5, step=0.5, group="Position tool",
+     tooltip="Take-profit is placed this many R above entry. The top of the green reward box is exactly this price.")
+riskCol   = input.color(color.new(color.red,   82), "Risk zone",   group="Position tool", inline="zones")
+rewardCol = input.color(color.new(color.green, 82), "Reward zone", group="Position tool", inline="zones")
+shadeSess = input.bool(true, "Shade entry/exit windows", group="Position tool")
+
+// ------------------------------ indicators -----------------------------------
+regime  = ta.ema(close, regime_len)
+atr_val = ta.atr(atr_len)
+plot(regime, "Regime EMA", color=color.new(color.orange, 0))
+
+inSession(sess) => not na(time(timeframe.period, sess, "Europe/London"))
+arm_entry = inSession(arm_entry_ses)
+arm_exit  = inSession(arm_exit_ses)
+regime_up = close > regime
+gate_ok   = (not use_regime) or regime_up
+
+// session shading (bgcolor must live in global scope)
+bgcolor(shadeSess and arm_entry ? color.new(color.teal,   88) : na, title="Entry window")
+bgcolor(shadeSess and arm_exit  ? color.new(color.purple, 88) : na, title="Exit window")
+
+// -------------------------------- sizing -------------------------------------
+// 1% of current equity at risk with the stop stop_mult*ATR away -> oz to buy.
+stop_dist = stop_mult * atr_val
+risk_qty  = (risk_pct / 100.0) * strategy.equity / stop_dist
+
+// -------------------------------- orders -------------------------------------
+// Reference entry / stop / target are locked in at the SIGNAL bar so the exact
+// same numbers drive both the bracket order and the drawings (no repaint, and
+// the TP limit == the top of the green reward box).
+var float pendingEntry  = na
+var float pendingStop   = na
+var float pendingTarget = na
+
+if arm_entry and gate_ok and strategy.position_size == 0 and stop_dist > 0
+    entryRef       = close
+    stopPrice      = entryRef - stop_dist
+    targetPrice    = entryRef + targetRR * (entryRef - stopPrice)
+    pendingEntry  := entryRef
+    pendingStop   := stopPrice
+    pendingTarget := targetPrice
+    strategy.entry("overnight", strategy.long, qty=risk_qty)
+    // Single OCO bracket submitted immediately after entry:
+    //   stop  = ATR disaster stop (unchanged)
+    //   limit = real take-profit at the top of the green reward box
+    strategy.exit("bracket", from_entry="overnight",
+         stop=stopPrice, limit=targetPrice,
+         comment_loss="disaster", comment_profit="take_profit")
+
+// Fallback: flatten into the London AM fix only if neither stop nor TP filled.
+if arm_exit and strategy.position_size > 0
+    strategy.close("overnight", comment="am_fix")
+
+// -------------------------- position-tool drawing ----------------------------
+var float posEntry  = na
+var float posStop   = na
+var float posQty    = na
+var int   posBar    = na
+var box   riskBox   = na
+var box   rewardBox = na
+var line  entryLine = na
+var line  stopLine  = na
+
+justEntered = strategy.position_size != 0 and strategy.position_size[1] == 0
+justExited  = strategy.position_size == 0 and strategy.position_size[1] != 0
+
+// --- new trade opened: draw the position tool ---
+if showPos and justEntered
+    posEntry := pendingEntry
+    posStop  := pendingStop
+    posQty   := strategy.position_size
+    posBar   := bar_index
+    // target IS the take-profit limit price submitted above (same stored value),
+    // i.e. exactly posEntry + targetRR * (posEntry - posStop).
+    target    = pendingTarget
+
+    riskBox   := box.new(posBar, posEntry, posBar, posStop,
+                     border_color=color.new(color.red, 50),   bgcolor=riskCol)
+    rewardBox := box.new(posBar, target, posBar, posEntry,
+                     border_color=color.new(color.green, 50), bgcolor=rewardCol)
+    entryLine := line.new(posBar, posEntry, posBar, posEntry, color=color.new(color.blue, 0), width=2)
+    stopLine  := line.new(posBar, posStop,  posBar, posStop,  color=color.new(color.red, 0),  width=1, style=line.style_dashed)
+    label.new(posBar, posStop,
+         text="BUY " + str.tostring(posQty, "#.###") + " oz @ " + str.tostring(posEntry, format.mintick) +
+              "\nStop " + str.tostring(posStop, format.mintick) + "   TP " + str.tostring(target, format.mintick),
+         style=label.style_label_up, color=color.new(color.blue, 0), textcolor=color.white, size=size.small)
+
+// --- trade still open: grow the boxes/lines to the right each bar ---
+if showPos and strategy.position_size != 0 and not na(riskBox)
+    box.set_right(riskBox,   bar_index)
+    box.set_right(rewardBox, bar_index)
+    line.set_x2(entryLine, bar_index)
+    line.set_x2(stopLine,  bar_index)
+
+// --- trade closed: finalize boxes and mark the exit ---
+if showPos and justExited and not na(riskBox)
+    n         = strategy.closedtrades
+    exitIdx   = n > 0 ? strategy.closedtrades.exit_bar_index(n - 1) : bar_index
+    exitPrice = n > 0 ? strategy.closedtrades.exit_price(n - 1)     : close
+    tradePnl  = n > 0 ? strategy.closedtrades.profit(n - 1)         : 0.0
+    riskUsd   = (posEntry - posStop) * posQty
+    rMult     = riskUsd != 0 ? tradePnl / riskUsd : 0.0
+    exitCol   = tradePnl >= 0 ? color.green : color.red
+
+    box.set_right(riskBox,   exitIdx)
+    box.set_right(rewardBox, exitIdx)
+    line.set_x2(entryLine, exitIdx)
+    line.set_x2(stopLine,  exitIdx)
+    line.new(posBar, posEntry, exitIdx, exitPrice, color=color.new(exitCol, 0), width=1, style=line.style_dashed)
+    label.new(exitIdx, exitPrice,
+         text="EXIT @ " + str.tostring(exitPrice, format.mintick) +
+              "\n" + str.tostring(tradePnl, "#.##") + " USD  (" + str.tostring(rMult, "#.##") + " R)",
+         style=label.style_label_down, color=color.new(exitCol, 15), textcolor=color.white, size=size.small)
+
+// --- always-visible arrows ---
+plotshape(showPos and justEntered, title="Buy",  style=shape.triangleup, location=location.belowbar,
+     color=color.new(color.green, 0), size=size.small, text="BUY")
+plotshape(showPos and justExited,  title="Exit", style=shape.xcross,     location=location.abovebar,
+     color=color.new(color.red, 0),   size=size.small, text="EXIT")
+
+// -------------------------------- logging ------------------------------------
+if barstate.islast
+    winRate = strategy.closedtrades > 0 ? strategy.wintrades / strategy.closedtrades * 100 : 0.0
+    log.info("=== Overnight Gold XAU 1h, " + str.tostring(risk_pct, "#.#") + "% risk, $" + str.tostring(strategy.initial_capital, "#") + " ===")
+    log.info("Trades:   " + str.tostring(strategy.closedtrades))
+    log.info("Win rate: " + str.tostring(winRate, "#.##") + " %")
+    log.info("Net P&L:  " + str.tostring(strategy.netprofit, "#.##"))
+    log.info("Equity:   " + str.tostring(strategy.equity, "#.##"))
+    log.info("Max DD:   " + str.tostring(strategy.max_drawdown, "#.##"))

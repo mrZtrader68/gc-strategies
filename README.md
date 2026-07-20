@@ -15,6 +15,13 @@ Inspired by Bell, *Arbitrage Trading Strategy in Gold Futures* ([SSRN 6077836](h
 Bollinger(20, 2) on daily GC=F: enter at band breach, exit at middle band,
 band-width stop, optional shorts.
 
+### 3. `overnight_gold_position_tools.pine` — TradingView strategy + position tool
+Pine Script v6 port of the overnight London-fix idea (arm long 14:00–15:00 London,
+exit into the 09:00–10:00 AM fix), with a 200-EMA regime gate, ATR disaster stop and
+1%-equity-at-risk sizing. Draws an on-chart **position tool** per trade: entry line,
+red risk zone / green reward zone box, BUY/EXIT arrows, and an exit label showing
+realized P&L and R. Apply it to an XAU/USD (or GC) 1H chart in TradingView.
+
 ## Usage
 
 ```bash
