@@ -1,0 +1,104 @@
+# Overnight Gold: London Fix Window + Regime (XAU/USD)
+# Long-only overnight gold trade: arm a long in the London PM-fix window
+# and flatten at the AM fix. Improved here by formalizing the EMA-200
+# regime gate as an explicit, research-backed FINAL directional filter
+# (see the block at `long_allowed`). Setup, entry, session, sizing, stop,
+# exit and trade-management logic are unchanged.
+
+strategy("Overnight Gold: London Fix Window + Regime (XAU/USD)",
+         overlay=true,
+         symbol="XAU/USD", timeframe="1H",
+         capital=10000,
+         commission=0.0001, commission_type="percent",
+         default_qty=1, pyramiding=0)
+use "econ" as eco
+
+regime_len = input(200,  "Regime EMA length", min=50, max=400)
+atr_len    = input(14,   "ATR length")
+stop_mult  = input(3.0,  "Disaster stop (ATR x)")
+use_stop   = input(true, "Use disaster stop")
+use_regime = input(true, "Use 200-EMA regime gate")
+debug      = input(true, "Show gate debug markers on arm bars")
+news_bars  = input(24,   "Block entries N bars after tier-1 news (0 = off)", min=0, max=200)
+arm_entry_ses = input_session("1400-1500", "Arm entry (London)")
+arm_exit_ses  = input_session("0900-1000", "Arm exit (London)")
+
+regime  = ema(close, regime_len)
+atr_val = atr(atr_len)
+plot(regime)
+
+arm_entry = in_session(arm_entry_ses, tz="Europe/London")
+arm_exit  = in_session(arm_exit_ses,  tz="Europe/London")
+in_win    = in_session("15:00-10:30", tz="Europe/London")
+
+# --- Regime state: research-backed EMA(200) trend filter ---
+# Classifies the prevailing trend only; it does NOT generate entries.
+bull_regime = close > regime      # bullish regime = price above the regime EMA (default 200)
+
+nfp  = eco.latest("NFP")
+cpi  = eco.latest("CPI")
+fomc = eco.latest("FOMC_RATE")
+nfp_a  = coalesce(nfp.actual,    -999999.0)
+nfp_p  = coalesce(nfp.previous,  -999999.0)
+cpi_a  = coalesce(cpi.actual,    -999999.0)
+cpi_p  = coalesce(cpi.previous,  -999999.0)
+fomc_a = coalesce(fomc.actual,   -999999.0)
+fomc_p = coalesce(fomc.previous, -999999.0)
+news_hit = (nfp_a != nfp_a[1] or nfp_p != nfp_p[1] or cpi_a != cpi_a[1] or cpi_p != cpi_p[1] or fomc_a != fomc_a[1] or fomc_p != fomc_p[1])
+
+persist bars_since_news = 99999
+bars_since_news = bars_since_news + 1
+if news_hit:
+    bars_since_news = 0
+    shape(flag, location=top, color=orange, size="tiny", text="NEWS")
+news_ok = news_bars == 0 or bars_since_news > news_bars
+
+if in_win and bull_regime:
+    bgcolor(rgba(212, 175, 55, 0.05))
+
+# ==================================================================
+# FINAL DIRECTIONAL FILTER  --  EMA-200 regime gate
+# ------------------------------------------------------------------
+# Basis: "Optimal Trend Following Rules in Two-State Regime Models"
+# (SSRN 4217513) -- under a trending regime the EMA is the optimal
+# trend-following filter; and the regime-filtered intraday gold
+# framework (SSRN 6650958) -- price vs. 200-EMA as the regime gate.
+#
+# The EMA never creates a trade. It is applied LAST, as a directional
+# veto:
+#   bull regime (close > EMA-200)  -> longs allowed
+#   bear regime (close < EMA-200)  -> shorts allowed
+# This strategy is long-only, so only the long clause gates an entry;
+# in a bear regime the overnight long is filtered out entirely. Setting
+# use_regime = false disables the gate (long is taken unfiltered).
+# ==================================================================
+long_allowed = (not use_regime) or bull_regime
+
+if debug and arm_entry:
+    if position.size != 0:
+        shape(circle, location=top, color=gray,   size="tiny", text="POS")
+    elif not long_allowed:
+        shape(circle, location=top, color=red,    size="tiny", text="EMA")
+    elif not news_ok:
+        shape(circle, location=top, color=orange, size="tiny", text="NEWS")
+
+if arm_entry and long_allowed and news_ok and position.size == 0:
+    entry("overnight", long)
+    shape(arrow_up, location=below_bar, color=green, size="small", text="PM")
+    if use_stop:
+        exit("disaster", from_entry="overnight", stop=close - stop_mult * atr_val)
+
+if arm_exit and position.size > 0:
+    exit("am_fix", from_entry="overnight")
+    shape(arrow_down, location=above_bar, color=red, size="small", text="AM")
+
+if last_bar:
+    t = table(position="top_right", rows=4, cols=2, bg=rgba(0, 0, 0, 0.85))
+    t.cell(0, 0, "Overnight Gold XAU 1h", gold)
+    t.cell(0, 1, "")
+    t.cell(1, 0, "Trades", white)
+    t.cell(1, 1, str(strategy.closed_trades), white)
+    t.cell(2, 0, "Win rate", white)
+    t.cell(2, 1, f"{strategy.win_rate:.1f}%", white)
+    t.cell(3, 0, "Net P&L", white)
+    t.cell(3, 1, f"{strategy.net_profit:.0f}", green if strategy.net_profit > 0 else red)
